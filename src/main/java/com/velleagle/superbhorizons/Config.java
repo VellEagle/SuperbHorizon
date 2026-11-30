@@ -96,17 +96,24 @@ public class Config {
      */
     public static final ForgeConfigSpec.BooleanValue GHOST_FULL_DETAIL;
 
-    /** DH から受け取る行列の並び順。true = 行優先 (動作確認済み)。モデルが変形して見える場合だけ反転させます。 */
-    public static final ForgeConfigSpec.BooleanValue DH_MATRIX_ROW_MAJOR;
-
     /** DH の深度 (奥行き) の向き。auto (推奨) / normal / reversed。自動判定が外れたときの逃げ道です。 */
     public static final ForgeConfigSpec.ConfigValue<String> DH_DEPTH_DIRECTION;
 
     /** シェーダー使用時に、ゴーストを LOD 地形の裏へ隠す処理を行うか。画面がおかしい場合は false。 */
     public static final ForgeConfigSpec.BooleanValue DH_SHADER_OCCLUSION;
 
-    /** デバッグログを出力するか。既定 false。 */
-    public static final ForgeConfigSpec.BooleanValue DEBUG_LOG;
+    /**
+     * 【デバッグ用】近くの車両もゴーストを作り、本物の車両の横に並べて表示するか。既定 false。
+     * アニメーション (砲塔・射撃・脚の出し入れなど) の同期を、本物と見比べて確認するための機能です。
+     * サーバー側の設定でもあります (マルチプレイではサーバーの設定ファイルも true にしてください)。
+     */
+    public static final ForgeConfigSpec.BooleanValue DEBUG_GHOST_BESIDE_REAL;
+
+    /**
+     * 【デバッグ用】並べて表示するときの、本物とゴーストのすき間 (ブロック単位)。既定 5。
+     * ゴーストは、車両の向きに関係なく、必ず本物の「右横」に置きます (車体の幅の分は自動で足します)。
+     */
+    public static final ForgeConfigSpec.DoubleValue DEBUG_GHOST_OFFSET;
 
     static {
         ForgeConfigSpec.Builder b = new ForgeConfigSpec.Builder();
@@ -231,10 +238,6 @@ public class Config {
                         "so keep this true if you want to see them on ghosts.",
                         "Setting it to false uses Superb Warfare's low-detail model, which is slightly lighter.")
                 .define("ghostFullDetailModel", true);
-        DH_MATRIX_ROW_MAJOR = b
-                .comment("Element order of the matrix received from Distant Horizons. true = row-major.",
-                        "Only flip this if ghost models appear in the wrong place or get distorted as the camera moves.")
-                .define("dhMatrixRowMajor", true);
         DH_DEPTH_DIRECTION = b
                 .comment("Depth direction used by Distant Horizons: auto / normal / reversed",
                         "  auto     : Detect automatically (recommended)",
@@ -247,9 +250,16 @@ public class Config {
                 .comment("When a shader pack is used, hide ghosts behind Distant Horizons LOD terrain.",
                         "Set to false if the screen looks broken (ghosts will then show through LOD terrain).")
                 .define("dhShaderOcclusion", true);
-        DEBUG_LOG = b
-                .comment("Write debug information to the log.")
-                .define("debugLog", false);
+        DEBUG_GHOST_BESIDE_REAL = b
+                .comment("[Debug] Also create ghosts for nearby vehicles and draw them beside the real vehicle,",
+                        "so animation sync (turrets, firing, landing gear, etc.) can be compared side by side.",
+                        "This is also read by the server: on a multiplayer server, enable it in the server's config too.")
+                .define("debugGhostBesideReal", false);
+        DEBUG_GHOST_OFFSET = b
+                .comment("[Debug] Gap (in blocks) between the real vehicle and the ghost when debugGhostBesideReal is on.",
+                        "The ghost is always placed on the right side of the real vehicle, whichever way it faces",
+                        "(the vehicle's width is added automatically).")
+                .defineInRange("debugGhostOffset", 5.0D, 0.0D, 256.0D);
         b.pop();
 
         SPEC = b.build();

@@ -87,6 +87,32 @@ public final class ShaderDhOcclusion {
     // シェーダーパックの判定と行列
     // ------------------------------------------------------------------
 
+    /**
+     * シェーダー (Oculus / Iris) が記録している、このフレームのモデルビュー行列 (gbufferModelView)。
+     * Oculus / Iris は「歩くときの視点の揺れ」を投影行列ではなくこの行列の側に入れています。
+     * 取得できなければ null。
+     */
+    public static Matrix4f currentModelView() {
+        if (!capturedLookedUp) {
+            capturedLookedUp = true;
+            try {
+                Class<?> c = Class.forName("net.irisshaders.iris.uniforms.CapturedRenderingState");
+                capturedState = c.getField("INSTANCE").get(null);
+                getGbufferModelView = c.getMethod("getGbufferModelView");
+                getGbufferProjection = c.getMethod("getGbufferProjection");
+            } catch (Throwable ignored) {
+                capturedState = null;
+            }
+        }
+        if (capturedState == null) return null;
+        try {
+            Matrix4fc modelView = (Matrix4fc) getGbufferModelView.invoke(capturedState);
+            return modelView == null ? null : new Matrix4f(modelView);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
     /** シェーダーパックが有効か。Oculus / Iris が無ければ false。 */
     public static boolean isShaderPackInUse() {
         if (!irisLookedUp) {

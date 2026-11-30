@@ -1,6 +1,5 @@
 package com.velleagle.superbhorizons.client;
 
-import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 
 import java.util.HashMap;
@@ -26,8 +25,6 @@ public final class RealRenderTracker {
 
     /** 車両の ID → 最後に本物が描かれたフレーム番号。 */
     private static final Map<Integer, Long> LAST_RENDER_FRAME = new HashMap<>();
-    /** 【デバッグ用】最後に本物が描かれた位置 (Minecraft が実際に使った補間後の位置)。 */
-    private static final Map<Integer, double[]> LAST_RENDER_POS = new HashMap<>();
 
     private static long frame = 1L;
     private static boolean active = false;
@@ -38,12 +35,6 @@ public final class RealRenderTracker {
         int id = entity.getId();
         if (GhostVehicleStore.get(id) == null) return;   // ゴーストのある車両だけ記録します
         LAST_RENDER_FRAME.put(id, frame);
-        if (GhostDebug.on()) {
-            LAST_RENDER_POS.put(id, new double[] {
-                    Mth.lerp(partialTick, entity.xOld, entity.getX()),
-                    Mth.lerp(partialTick, entity.yOld, entity.getY()),
-                    Mth.lerp(partialTick, entity.zOld, entity.getZ())});
-        }
     }
 
     /** フレームの終わり (GhostRenderer の AFTER_LEVEL) に呼びます。 */
@@ -52,7 +43,6 @@ public final class RealRenderTracker {
         if (frame % 1200L == 0L) {
             // 古い記録を片付けます (1 分ほど描かれていない車両)
             LAST_RENDER_FRAME.values().removeIf(f -> frame - f > 1200L);
-            LAST_RENDER_POS.keySet().retainAll(LAST_RENDER_FRAME.keySet());
         }
     }
 
@@ -70,13 +60,7 @@ public final class RealRenderTracker {
         return f != null && f >= frame - 1L;
     }
 
-    /** 【デバッグ用】最後に本物が描かれた位置。記録が無ければ null。 */
-    public static double[] lastRenderPos(int id) {
-        return LAST_RENDER_POS.get(id);
-    }
-
     public static void clear() {
         LAST_RENDER_FRAME.clear();
-        LAST_RENDER_POS.clear();
     }
 }

@@ -61,7 +61,11 @@ public final class GhostFireEffects {
         // ただし DH が Minecraft の画面を LOD へ置き換える距離では、本物の車両が見えなくなり、
         // 代わりにゴーストが描かれるため、ゴーストの射撃アニメーションだけは再生します。
         Vec3 cam = mc.gameRenderer.getMainCamera().getPosition();
-        boolean realShown = GhostRenderer.realEntityDrawsItself(level, ghost, cam);
+        // 本物の横に並べて表示する設定 (debugGhostBesideReal) のときは、本物が描かれていても
+        // ゴーストは別の場所に描かれているので、ゴーストでも射撃を再生します
+        // (以前はここで「本物が描かれている」と判断して何もしておらず、並べたゴーストから射撃が出ませんでした)
+        boolean realShown = !GhostRenderer.debugBeside(ghost)
+                && GhostRenderer.realEntityDrawsItself(level, ghost, cam);
         boolean faded = GhostRenderer.inDhFadeZone(ghost, cam);
         if (realShown && !faded) return;
 
@@ -143,9 +147,11 @@ public final class GhostFireEffects {
         int intervalMs = Config.UPDATE_INTERVAL.get() * 50;
         float t = ghost.lerpFactor(intervalMs);
         // ゴーストが今表示されている位置を基準にします (受信間隔ぶん遅れて表示しているため)
-        double baseX = ghost.lerpX(t);
+        // (本物の横に並べて表示する設定のときは、ゴーストと同じだけ右横にずらします)
+        float yRot = ghost.lerpYRot(t);
+        double baseX = ghost.lerpX(t) + GhostRenderer.debugSideX(ghost, level, yRot);
         double baseY = ghost.lerpY(t);
-        double baseZ = ghost.lerpZ(t);
+        double baseZ = ghost.lerpZ(t) + GhostRenderer.debugSideZ(ghost, level, yRot);
 
         for (GhostSnapshotPacket.Shot shot : shots) {
             if (shot.muzzle == GhostSnapshotPacket.MUZZLE_NONE) continue;

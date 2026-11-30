@@ -34,6 +34,7 @@ public class DhApplyShaderLateHook extends DhApiBeforeApplyShaderRenderEvent {
         return registered;
     }
 
+
     public static boolean register() {
         if (registered) return true;
         try {

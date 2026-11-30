@@ -13,7 +13,9 @@ import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
+import com.mojang.math.Axis;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.lwjgl.opengl.GL11;
 
 import java.util.HashSet;
@@ -70,21 +72,15 @@ public class DhModelRenderer {
      *                 理由は DhApplyShaderLateHook を参照してください。
      */
     public static void render(boolean latePass) {
-        if (!latePass) {
-            GhostDebug.dhCall();   // 【デバッグ用】DH の描画処理が呼ばれた回数
-            GhostDebug.dhFog(RenderSystem.getShaderFogStart(), RenderSystem.getShaderFogEnd());
-        }
         // 後の組が登録できていなければ、先の組がすべてのゴーストを描きます (従来どおり)
         boolean split = DhApplyShaderLateHook.isRegistered();
         if (!isEnabled()) {
-            GhostDebug.dhNote("disabled");
             rendered = new HashSet<>();
             return;
         }
 
         float[] m = DhDepthHook.mvmProj;
         if (m == null || m.length < 16) {
-            GhostDebug.dhNote("no-dh-matrix");
             if (!loggedNoMatrix) {
                 loggedNoMatrix = true;
                 SuperbHorizons.LOGGER.warn(
@@ -108,6 +104,38 @@ public class DhModelRenderer {
         Vec3 cam = camera.getPosition();
 
         Set<Integer> drawn = new HashSet<>();
+
+        // --- この組で描くゴーストを先に選びます ---
+        // 描くものが 1 台も無い組では、描画の準備 (深度の書き写し・OpenGL の状態の控えなど) を一切しません
+        // (本物の車両が描かれているだけのときに、余計な処理で画面を乱さないため)
+        java.util.List<GhostVehicle> todo = new java.util.ArrayList<>();
+        for (GhostVehicle ghost : ghosts) {
+            // DH が Minecraft の画面を LOD へ置き換える距離では、本物の車両が描かれていても見えなくなるため、
+            // 下の 2 つの判定をせずに、ここ (DH の画面) へゴーストを描きます
+            boolean faded = GhostRenderer.inDhFadeZone(ghost, cam);
+            // 本物のエンティティが画面に描かれているならそちらに任せる
+            // (読み込まれていても、遠くて描かれていない場合はゴーストを描きます)
+            // (【デバッグ用】並べて表示する機能が有効なら、本物が描かれていてもゴーストを描きます)
+            if (!faded && !GhostRenderer.debugBeside(ghost) && GhostRenderer.realEntityDrawsItself(level, ghost, cam)) {
+                continue;
+            }
+            // 読み込み済みの地形の中にいるゴーストは、通常の描画 (GhostRenderer) で描きます
+            boolean nearby = GhostRenderer.insideLoadedTerrain(level, ghost, cam);
+            if (!faded && nearby) continue;
+            // 描画距離の中のゴーストは後の組、LOD 地形の範囲のゴーストは先の組で描きます
+            // (Simple Clouds の雲・霧がゴーストの形にくり抜かれないように。DhApplyShaderLateHook を参照)
+            // 振り分けは距離だけで決めます (地形の準備状態は、地上に降りてから上昇した後などで変わるため)
+            boolean inVanilla = GhostRenderer.insideVanillaRange(ghost, cam);
+            if (split && inVanilla != latePass) continue;
+            if (GhostRenderer.removedBySbw(level, ghost, cam)) continue;   // SBW が既に消した弾
+
+            todo.add(ghost);
+        }
+        if (todo.isEmpty()) {
+            if (!latePass) rendered = new HashSet<>();
+            return;
+        }
+
 
         // --- 描画状態を DH に合わせる ---
         Matrix4f previousProjection = RenderSystem.getProjectionMatrix();
@@ -134,7 +162,6 @@ public class DhModelRenderer {
                 depthReversed = earlyDepthReversed;
             } else {
                 depthReversed = DhDepthDirection.isReversed(dhMatrix, camera, !shaderMode, !latePass);
-                GhostDebug.dhInfo(shaderMode, depthReversed);
             }
             if (!latePass) {
                 earlyDepthReversed = depthReversed;
@@ -146,19 +173,37 @@ public class DhModelRenderer {
             // 判定できない場合は通常の向きとして扱います
         }
 
+        // ---- 位置と向きの渡し方 (シェーダーとの相性のため) ----
+        // DH の行列 (dhMatrix) は「投影 × カメラの向き」が 1 つにまとまったものです。
+        // 以前はこれをまるごと「投影行列」として渡していましたが、シェーダーパックは
+        // 「モデルビュー行列 = カメラの向き」「投影行列 = 純粋な投影」という前提で、光・影・霧・TAA などを計算します。
+        // そこで、カメラの向きと投影に分け直し、普通のエンティティと同じ形で渡します。
+        Matrix4f viewRotation = new Matrix4f()
+                .rotation(Axis.XP.rotationDegrees(camera.getXRot()))
+                .rotate(Axis.YP.rotationDegrees(camera.getYRot() + 180.0F));
+        // 視点の揺れ (歩くときの揺れ・ダメージの揺れ) を、本物の車両と同じくモデルビュー行列の側に入れます。
+        // シェーダー (Oculus / Iris) 使用時は揺れがモデルビュー行列の側にあり、DH の行列にも入っています。
+        // 投影の側に混ぜたままにすると、シェーダーが揺れを取りこぼし、歩くたびにゴーストが上下に動いて見えます。
+        // (投影 = DH の行列 × (揺れ × カメラの向き)⁻¹。掛け合わせると DH の行列に戻るので、画面上の位置は同じです)
+        Matrix4f viewBob = GhostRenderer.viewBob(camera, shaderMode);
+        Matrix4f passProjection = new Matrix4f(dhMatrix).mul(new Matrix4f(viewBob).mul(viewRotation).invert());
+
         // 他の Mod (Simple Clouds など) と同じイベントの中で描くため、OpenGL の状態を控えておき、
         // 描き終わったら正確に戻します (GlStateGuard)。
         GlStateGuard glGuard = GlStateGuard.begin();
         // Accelerated Rendering が入っている場合、ゴーストを描く間だけ通常の描き方にしてもらいます
         // (後でまとめて描かれると位置が抜け落ちてプレイヤーの真上に出るため。AcceleratedRenderingCompat を参照)
         boolean arVanilla = AcceleratedRenderingCompat.useVanillaPipeline();
+        // SBW Optimized が本物の車両の分として控えている「描く予定」を、ゴーストを描く間だけ脇に避けます
+        // (ゴーストの分だけを描き切るため。SbwOptimizedCompat.stashOthers を参照)
+        Object sbwStash = SbwOptimizedCompat.stashOthers();
         try {
-            // DH の行列をそのまま投影行列として設定します。
-            // これで「カメラからの相対座標」がそのまま DH の画面座標になります。
-            RenderSystem.setProjectionMatrix(dhMatrix, VertexSorting.DISTANCE_TO_ORIGIN);
+            // DH の投影 (カメラの向きを除いたもの) を投影行列として設定します。
+            RenderSystem.setProjectionMatrix(passProjection, VertexSorting.DISTANCE_TO_ORIGIN);
 
             modelViewStack.pushPose();
             modelViewStack.setIdentity();
+            modelViewStack.mulPoseMatrix(viewBob);   // 視点の揺れ (上を参照)
             RenderSystem.applyModelViewMatrix();
 
             RenderSystem.enableDepthTest();
@@ -175,45 +220,21 @@ public class DhModelRenderer {
 
             int intervalMs = Config.UPDATE_INTERVAL.get() * 50;
             boolean fullDetail = Config.GHOST_FULL_DETAIL.get();
+            // 1.20.1 の Minecraft と同じく、カメラの向きは PoseStack 側に入れます
+            // (車体の向き (法線) と光の向きの基準がそろい、明暗も正しくなります)
             PoseStack pose = new PoseStack();
+            pose.mulPose(Axis.XP.rotationDegrees(camera.getXRot()));
+            pose.mulPose(Axis.YP.rotationDegrees(camera.getYRot() + 180.0F));
 
-            for (GhostVehicle ghost : ghosts) {
-                // DH が Minecraft の画面を LOD へ置き換える距離では、本物の車両が描かれていても見えなくなるため、
-                // 下の 2 つの判定をせずに、ここ (DH の画面) へゴーストを描きます
-                boolean faded = GhostRenderer.inDhFadeZone(ghost, cam);
-                // 本物のエンティティが画面に描かれているならそちらに任せる
-                // (読み込まれていても、遠くて描かれていない場合はゴーストを描きます)
-                if (!faded && GhostRenderer.realEntityDrawsItself(level, ghost, cam)) {
-                    GhostDebug.dh(ghost, "real-shown");
-                    continue;
-                }
-                // 読み込み済みの地形の中にいるゴーストは、通常の描画 (GhostRenderer) で描きます
-                boolean nearby = GhostRenderer.insideLoadedTerrain(level, ghost, cam);
-                if (!faded && nearby) {
-                    if (!latePass) GhostDebug.dh(ghost, "near-terrain");
-                    continue;
-                }
-                // 描画距離の中のゴーストは後の組、LOD 地形の範囲のゴーストは先の組で描きます
-                // (Simple Clouds の雲・霧がゴーストの形にくり抜かれないように。DhApplyShaderLateHook を参照)
-                // 振り分けは距離だけで決めます (地形の準備状態は、地上に降りてから上昇した後などで変わるため)
-                boolean inVanilla = GhostRenderer.insideVanillaRange(ghost, cam);
-                if (split && inVanilla != latePass) continue;
-                logPass(ghost, latePass, faded, nearby, inVanilla);
-                if (GhostRenderer.removedBySbw(level, ghost, cam)) {   // SBW が既に消した弾
-                    GhostDebug.dh(ghost, "sbw-removed");
-                    continue;
-                }
-
+            for (GhostVehicle ghost : todo) {
                 Entity dummy = ghost.getDummy(level);
-                if (dummy == null) {
-                    GhostDebug.dh(ghost, "no-dummy");
-                    continue;
-                }
+                if (dummy == null) continue;
 
                 float t = ghost.lerpFactor(intervalMs);
-                double gx = ghost.lerpX(t);
+                // 【デバッグ用】並べて表示するときは、本物の右横にずらします
+                double gx = ghost.lerpX(t) + GhostRenderer.debugSideX(ghost, level, ghost.lerpYRot(t));
                 double gy = ghost.lerpY(t);
-                double gz = ghost.lerpZ(t);
+                double gz = ghost.lerpZ(t) + GhostRenderer.debugSideZ(ghost, level, ghost.lerpYRot(t));
                 float gyRot = ghost.lerpYRot(t);
                 float gxRot = ghost.lerpXRot(t);
                 float gRoll = ghost.lerpRoll(t);
@@ -241,8 +262,9 @@ public class DhModelRenderer {
                 double ry = gy - cam.y;
                 double rz = gz - cam.z;
 
-                if (fullDetail && !ghost.projectile) {
-                    // --- 通常モデルで描く (SBW の簡略モデルを使わせない) ---
+                if (fullDetail && !ghost.projectile && GhostRenderer.legacyFullDetail()) {
+                    // --- 【旧方式】通常モデルで描く (SBW の簡略モデルを使わせない) ---
+                    // (SbwLodBypass が使えない古い SBW で、シェーダーを使っていないときだけ通ります)
                     // SBW は、描画時の位置 (PoseStack の平行移動) からカメラとの距離を測り、
                     // 遠ければ簡略モデル (LOD) に切り替えます。簡略モデルでは射撃アニメーションと
                     // 武装 (翼下のミサイル等) の表示が省略されます。
@@ -251,12 +273,15 @@ public class DhModelRenderer {
                     // モデルビュー行列は描画の瞬間に使われるため、1 台ずつ描き切ります。
                     if (depthReversed) useReversedDepthTest();
                     buffers.endBatch();
+                    // カメラの向きで回した後の位置 (視点から見た位置) を、モデルビュー行列に入れます
+                    Vector3f viewPos = pose.last().pose().transformPosition(
+                            (float) rx, (float) ry, (float) rz, new Vector3f());
                     modelViewStack.pushPose();
-                    modelViewStack.translate(rx, ry, rz);
+                    modelViewStack.translate(viewPos.x(), viewPos.y(), viewPos.z());
                     RenderSystem.applyModelViewMatrix();
                     // 半透明部分 (キャノピー等) の前後の並べ替えも、カメラの位置を基準にします
-                    RenderSystem.setProjectionMatrix(dhMatrix,
-                            VertexSorting.byDistance((float) -rx, (float) -ry, (float) -rz));
+                    RenderSystem.setProjectionMatrix(passProjection,
+                            VertexSorting.byDistance(-viewPos.x(), -viewPos.y(), -viewPos.z()));
                     try {
                         if (depthReversed) useReversedDepthTest();
                         dispatcher.render(dummy, 0.0D, 0.0D, 0.0D, gyRot, 1.0F,
@@ -267,19 +292,19 @@ public class DhModelRenderer {
                         if (depthReversed) useReversedDepthTest();
                         SbwOptimizedCompat.flushQueuedModels();
                         drawn.add(ghost.entityId);
-                        GhostDebug.dh(ghost, "drawn");
                     } catch (Throwable e) {
-                        GhostDebug.dh(ghost, "error");
-                        GhostDebug.error("dh", ghost, e);
                         ghost.discardDummy();
                     } finally {
                         modelViewStack.popPose();
                         RenderSystem.applyModelViewMatrix();
-                        RenderSystem.setProjectionMatrix(dhMatrix, VertexSorting.DISTANCE_TO_ORIGIN);
+                        RenderSystem.setProjectionMatrix(passProjection, VertexSorting.DISTANCE_TO_ORIGIN);
                     }
                     continue;
                 }
 
+                // 位置は普通に PoseStack で渡します (シェーダーとの相性のため。SbwLodBypass を参照)。
+                // 通常モデルで描く設定なら、描く間だけ SBW の簡略モデルへの切り替えを止めます。
+                long lod = (fullDetail && !ghost.projectile) ? SbwLodBypass.begin() : SbwLodBypass.NOT_USED;
                 pose.pushPose();
                 pose.translate(rx, ry, rz);
                 // 車両のレンダラーが途中で比較方法を変えていても、1 台ごとにかけ直します
@@ -288,11 +313,10 @@ public class DhModelRenderer {
                     dispatcher.render(dummy, 0.0D, 0.0D, 0.0D, gyRot, 1.0F,
                             pose, buffers, GhostRenderer.lightFor(dispatcher, ghost, dummy, false));   // 車両は空の光のみ (夜は暗い)、曳光弾は自ら光る
                     drawn.add(ghost.entityId);
-                        GhostDebug.dh(ghost, "drawn");
                 } catch (Throwable e) {
-                    GhostDebug.dh(ghost, "error");
-                        GhostDebug.error("dh", ghost, e);
-                        ghost.discardDummy();
+                    ghost.discardDummy();
+                } finally {
+                    SbwLodBypass.end(lod);
                 }
                 pose.popPose();
             }
@@ -315,8 +339,6 @@ public class DhModelRenderer {
             }
 
         } catch (Throwable e) {
-            GhostDebug.dhNote("failed");
-            GhostDebug.error("dh-frame", null, e);
             if (!loggedFailure) {
                 loggedFailure = true;
                 SuperbHorizons.LOGGER.warn("[Superb Horizons] DH のバッファへの描画に失敗", e);
@@ -333,6 +355,8 @@ public class DhModelRenderer {
             modelViewStack.popPose();
             RenderSystem.applyModelViewMatrix();
             RenderSystem.setProjectionMatrix(previousProjection, previousSorting);
+            // SBW Optimized の「描く予定」(本物の車両の分) を元に戻します
+            SbwOptimizedCompat.restoreOthers(sbwStash);
             // Accelerated Rendering の描き方を元に戻します
             AcceleratedRenderingCompat.restore(arVanilla);
             // OpenGL の状態を、ゴーストを描く前 (DH や他の Mod が使っていた状態) へ戻します
@@ -346,19 +370,6 @@ public class DhModelRenderer {
         } else {
             rendered = drawn;
         }
-    }
-
-    /** 【デバッグ用】ゴーストごとに、どちらの組で描いたかを 2 秒に 1 回ログに出します (debugLog = true のときだけ) */
-    private static final java.util.Map<Integer, Long> DEBUG_PASS_LOG = new java.util.HashMap<>();
-
-    private static void logPass(GhostVehicle g, boolean latePass, boolean faded, boolean nearby, boolean inVanilla) {
-        if (!GhostDebug.on()) return;
-        long now = System.currentTimeMillis();
-        Long last = DEBUG_PASS_LOG.get(g.entityId);
-        if (last != null && now - last < 2000L) return;
-        DEBUG_PASS_LOG.put(g.entityId, now);
-        SuperbHorizons.LOGGER.info("[Superb Horizons][debug] DH pass={} ghost={} faded={} nearby={} inVanillaRange={} split={}",
-                latePass ? "late" : "early", g.entityId, faded, nearby, inVanilla, DhApplyShaderLateHook.isRegistered());
     }
 
     /**
@@ -395,21 +406,12 @@ public class DhModelRenderer {
      * 視点に応じて変形します。
      */
     private static Matrix4f toMatrix(float[] m) {
-        boolean rowMajor = Config.DH_MATRIX_ROW_MAJOR.get();
-
-        if (rowMajor) {
-            // 行優先で届いた値を、列ごとに並べ替えます
-            return new Matrix4f(
-                    m[0], m[4], m[8], m[12],
-                    m[1], m[5], m[9], m[13],
-                    m[2], m[6], m[10], m[14],
-                    m[3], m[7], m[11], m[15]);
-        }
+        // 行優先で届いた値を、列ごとに並べ替えます
         return new Matrix4f(
-                m[0], m[1], m[2], m[3],
-                m[4], m[5], m[6], m[7],
-                m[8], m[9], m[10], m[11],
-                m[12], m[13], m[14], m[15]);
+                m[0], m[4], m[8], m[12],
+                m[1], m[5], m[9], m[13],
+                m[2], m[6], m[10], m[14],
+                m[3], m[7], m[11], m[15]);
     }
 
     public static void reset() {

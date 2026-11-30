@@ -51,9 +51,6 @@ public class VehicleTracker {
 
     private static int tickCounter = 0;
 
-    /** 【デバッグ用】プレイヤーごとに、最後に送信内容をログに出した時刻。 */
-    private static final Map<UUID, Long> DEBUG_LAST_LOG = new HashMap<>();
-
     // ------------------------------------------------------------------
     // 車両の登録 / 削除
     // ------------------------------------------------------------------
@@ -160,9 +157,13 @@ public class VehicleTracker {
         tickCounter = 0;
 
         double maxDist = Config.MAX_DISTANCE.get();
-        double minDist = Config.MIN_DISTANCE.get();
+        // 【デバッグ用】本物の横にゴーストを並べる機能が有効なら、近くの車両も送ります
+        double minDist = Config.DEBUG_GHOST_BESIDE_REAL.get() ? 0.0D : Config.MIN_DISTANCE.get();
         double maxDistSqr = maxDist * maxDist;
         double minDistSqr = minDist * minDist;
+        // 発射体は【デバッグ用】の機能の対象外 (本物と重なってしまうため、通常どおりの下限を使います)
+        double projMinDist = Config.MIN_DISTANCE.get();
+        double projMinDistSqr = projMinDist * projMinDist;
         int maxCount = Config.MAX_VEHICLES.get();
         boolean sendAnimation = Config.SEND_ANIMATION.get();
         double animDist = Config.ANIMATION_MAX_DISTANCE.get();
@@ -227,25 +228,14 @@ public class VehicleTracker {
                 Map<Integer, long[]> sentBefore = GUN_DATA_SENT.getOrDefault(player.getUUID(), Map.of());
                 Map<Integer, long[]> sentNow = new HashMap<>();
 
-                // 【デバッグ用】送らなかった車両の数 (debugLog = true のときだけログに出します)
-                int dbgTooClose = 0, dbgTooFar = 0, dbgBadType = 0;
                 for (Entity v : vehicles) {
                     double dSqr = v.distanceToSqr(player.getX(), player.getY(), player.getZ());
                     // 近すぎる車両は本物のエンティティが描画するので送らない
-                    if (dSqr < minDistSqr) {
-                        dbgTooClose++;
-                        continue;
-                    }
-                    if (dSqr > maxDistSqr) {
-                        dbgTooFar++;
-                        continue;
-                    }
+                    if (dSqr < minDistSqr) continue;
+                    if (dSqr > maxDistSqr) continue;
 
                     int typeId = BuiltInRegistries.ENTITY_TYPE.getId(v.getType());
-                    if (typeId < 0) {
-                        dbgBadType++;
-                        continue;
-                    }
+                    if (typeId < 0) continue;
 
                     // 可動部分の状態。遠すぎる車両では通信量を抑えるため送りません。
                     GhostAnimation animation = null;
@@ -288,7 +278,6 @@ public class VehicleTracker {
                     entries.add(entry);
                 }
 
-                int dbgBeforeCap = entries.size();
                 // 台数が多すぎる場合は近い順に打ち切る
                 if (entries.size() > maxCount) {
                     entries.sort((a, bb) -> Double.compare(
@@ -301,30 +290,6 @@ public class VehicleTracker {
                 }
                 GUN_DATA_SENT.put(player.getUUID(), sentNow);
 
-                // 【デバッグ用】このプレイヤーへの送信内容のまとめ (3 秒に 1 回)
-                if (Config.DEBUG_LOG.get()) {
-                    long nowMs = System.currentTimeMillis();
-                    Long lastMs = DEBUG_LAST_LOG.get(player.getUUID());
-                    if (lastMs == null || nowMs - lastMs >= 3000L) {
-                        DEBUG_LAST_LOG.put(player.getUUID(), nowMs);
-                        StringBuilder list = new StringBuilder();
-                        int shown = 0;
-                        for (Entity v : vehicles) {
-                            if (shown++ >= 8) {
-                                list.append(" ...");
-                                break;
-                            }
-                            list.append(String.format(java.util.Locale.ROOT, " #%d(%.1fm)", v.getId(),
-                                    Math.sqrt(v.distanceToSqr(player.getX(), player.getY(), player.getZ()))));
-                        }
-                        SuperbHorizons.LOGGER.info(
-                                "[SH-DEBUG] server player={} dim={} vehiclesInLevel={} sent={} tooClose(<{}m)={} tooFar(>{}m)={} badType={} cappedFrom={} |{}",
-                                player.getGameProfile().getName(), serverLevel.dimension().location(),
-                                vehicles.size(), entries.size(), minDist, dbgTooClose, maxDist, dbgTooFar,
-                                dbgBadType, dbgBeforeCap, list);
-                    }
-                }
-
                 // --- 発射体 (砲弾・ロケット・ミサイル・爆弾など) ---
                 if (!activeProjectiles.isEmpty()) {
                     List<GhostSnapshotPacket.Entry> flying = new ArrayList<>();
@@ -333,7 +298,7 @@ public class VehicleTracker {
                         int owner = pair[1].getId();
 
                         double dSqr = p.distanceToSqr(player.getX(), player.getY(), player.getZ());
-                        if (dSqr < minDistSqr) continue;
+                        if (dSqr < projMinDistSqr) continue;
                         if (dSqr > maxDistSqr) continue;
 
                         // このプレイヤーの画面に SBW 本体の弾が届く範囲 (描画距離の中) では、ゴーストは送りません。
