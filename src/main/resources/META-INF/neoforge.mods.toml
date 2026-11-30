@@ -5,7 +5,7 @@ issueTrackerURL = "https://github.com/VellEagle"
 
 [[mods]]
 modId = "superbhorizons"
-version = "1.0.3"
+version = "1.1.0"
 displayName = "Superb Horizons"
 authors = "VellEagle"
 description = '''

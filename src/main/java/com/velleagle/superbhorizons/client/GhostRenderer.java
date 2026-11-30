@@ -56,8 +56,6 @@ import net.neoforged.fml.ModList;
 @EventBusSubscriber(modid = SuperbHorizons.MODID, value = Dist.CLIENT)
 public class GhostRenderer {
 
-    private static int debugFrameCounter = 0;
-
     /**
      * ゴーストに使う明るさ。
      *
@@ -139,11 +137,6 @@ public class GhostRenderer {
         return (near + 16.0) * 1.5;
     }
 
-    /** 【デバッグ用】DH の内部の計算を呼び出せているか */
-    public static boolean dhNearClipReflected() {
-        return dhNearClipMethod != null;
-    }
-
     /** DH の内部を呼び出せなかったときの代わりの計算 (DH 3.3.3 の自動設定と同じ式) */
     private static float estimateDhNearClip() {
         Minecraft mc = Minecraft.getInstance();
@@ -192,10 +185,97 @@ public class GhostRenderer {
      */
     public static boolean hideRealBecauseGhostInDh(Entity entity, double camX, double camY, double camZ) {
         if (!Config.RENDER_GHOSTS.get() || !useDhModel()) return false;
+        if (debugBesideReal()) return false;   // 【デバッグ用】並べて表示するときは、本物も必ず描きます
         GhostVehicle ghost = GhostVehicleStore.get(entity.getId());
         if (ghost == null || ghost.projectile) return false;
         if (!DhModelRenderer.renderedLastFrame().contains(entity.getId())) return false;
-        return inDhFadeZone(ghost, new Vec3(camX, camY, camZ));
+        boolean hide = inDhFadeZone(ghost, new Vec3(camX, camY, camZ));
+        return hide;
+    }
+
+    /**
+     * 通常モデルで描くときに、旧方式 (車両の位置をモデルビュー行列の側に入れる) を使うか。
+     * 旧方式はシェーダー使用時に「黒い三角」(砲身などが空へ引き伸ばされる) を出すため、
+     * SBW の簡略モデルを止める仕組み (SbwLodBypass) が使えるなら常にそちらを使い、
+     * 使えない場合もシェーダー使用時は旧方式を使いません (遠くでは簡略モデルになります)。
+     */
+    static boolean legacyFullDetail() {
+        return !SbwLodBypass.available() && !ShaderDhOcclusion.isShaderPackInUse();
+    }
+
+    /** 【デバッグ用】本物の車両の横にゴーストを並べて表示する機能が有効か (Config.DEBUG_GHOST_BESIDE_REAL) */
+    public static boolean debugBesideReal() {
+        return Config.DEBUG_GHOST_BESIDE_REAL.get();
+    }
+
+    /** 【デバッグ用】このゴーストを本物の横に並べて表示するか (発射体は対象外) */
+    public static boolean debugBeside(GhostVehicle ghost) {
+        return !ghost.projectile && debugBesideReal();
+    }
+
+    /**
+     * 【デバッグ用】ゴーストを本物の「右横」へずらす量 (X 方向、ブロック)。機能が無効、または発射体なら 0。
+     * 車体の向き yRot を基準にするので、車両がどちらを向いていても必ず右側になります。
+     * (Minecraft の向き: yRot = 0 で南 (Z+) を向き、そのときの右手側は西 (X-) です)
+     */
+    public static double debugSideX(GhostVehicle ghost, ClientLevel level, float yRot) {
+        double d = debugSideDistance(ghost, level);
+        return d == 0.0D ? 0.0D : -Math.cos(Math.toRadians(yRot)) * d;
+    }
+
+    /** 【デバッグ用】ゴーストを本物の「右横」へずらす量 (Z 方向、ブロック)。debugSideX を参照 */
+    public static double debugSideZ(GhostVehicle ghost, ClientLevel level, float yRot) {
+        double d = debugSideDistance(ghost, level);
+        return d == 0.0D ? 0.0D : -Math.sin(Math.toRadians(yRot)) * d;
+    }
+
+    /** 【デバッグ用】本物の中心からゴーストの中心までの距離 = 車体の幅 + 設定のすき間 */
+    private static double debugSideDistance(GhostVehicle ghost, ClientLevel level) {
+        if (!debugBeside(ghost)) return 0.0D;
+        double width = 0.0D;
+        try {
+            Entity dummy = ghost.getDummy(level);
+            if (dummy != null) width = dummy.getBbWidth();
+        } catch (Throwable ignored) {
+        }
+        return width + Config.DEBUG_GHOST_OFFSET.get();
+    }
+
+    /** Minecraft のモデルビュー行列 (カメラの向き。シェーダー使用時は視点の揺れも含む)。空を描いた直後に控えたもの */
+    private static Matrix4f mcModelView;
+
+    /**
+     * 視点の揺れ (歩くときの揺れ・ダメージの揺れ) のうち、モデルビュー行列の側に入っている分を取り出します。
+     *
+     * ■ なぜ必要か (2026/11/29: 「歩くたびにゴーストが上下する」)
+     * Oculus / Iris は、シェーダーで正しく計算できるように、視点の揺れを投影行列ではなく
+     * モデルビュー行列の側へ移しています。これまでゴーストはカメラの向きだけからモデルビュー行列を
+     * 組み立てていたため、この揺れが抜け落ち、地形だけが揺れてゴーストが上下に動いて見えていました。
+     *
+     * 戻り値 = (Minecraft のモデルビュー行列) × (カメラの向き)⁻¹。シェーダー無しでは、ほぼ「何もしない行列」です。
+     * 取り出せない・値がおかしい場合は「何もしない行列」を返します。
+     */
+    public static Matrix4f viewBob(Camera camera, boolean shaderMode) {
+        Matrix4f mv = shaderMode ? ShaderDhOcclusion.currentModelView() : null;
+        if (mv == null) {
+            mv = mcModelView == null ? null : new Matrix4f(mcModelView);
+        }
+        if (mv == null) {
+            return new Matrix4f();
+        }
+        Matrix4f rotation = new Matrix4f()
+                .rotation(Axis.XP.rotationDegrees(camera.getXRot()))
+                .rotate(Axis.YP.rotationDegrees(camera.getYRot() + 180.0F));
+        Matrix4f bob = mv.mul(rotation.invert());
+        // 揺れは小さな回転と平行移動だけのはずです。大きくずれていたら (取り出した行列が別物) 使いません
+        boolean sane = Math.abs(bob.m00() - 1) < 0.5F && Math.abs(bob.m11() - 1) < 0.5F && Math.abs(bob.m22() - 1) < 0.5F
+                && Math.abs(bob.m30()) < 3F && Math.abs(bob.m31()) < 3F && Math.abs(bob.m32()) < 3F
+                && Math.abs(bob.m03()) < 1e-3F && Math.abs(bob.m13()) < 1e-3F && Math.abs(bob.m23()) < 1e-3F
+                && Math.abs(bob.m33() - 1) < 1e-3F;
+        if (!sane) {
+            return new Matrix4f();
+        }
+        return bob;
     }
 
     public static boolean inDhFadeZone(GhostVehicle ghost, Vec3 cam) {
@@ -225,35 +305,39 @@ public class GhostRenderer {
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
         // Distant Horizons の合成より後に描かないとゴーストが消えるため、天候描画の後に描きます
         if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_LEVEL) {
-            // 【デバッグ用】このフレームのゴーストの状態をまとめてログに出します (debugLog = true のときだけ)
-            if (GhostDebug.on()) {
-                try {
-                    renderDebugBoxes(event.getCamera());
-                } catch (Throwable e) {
-                    GhostDebug.error("debug-boxes", null, e);
-                }
-            }
-            GhostDebug.endFrame(Minecraft.getInstance().level, event.getCamera().getPosition(), event.getFrustum());
             RealRenderTracker.endFrame();
             return;
         }
-        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_WEATHER) return;
+        // 画面の揺れ (歩くときの視点の揺れ) を含んだ Minecraft のモデルビュー行列を、空を描いた直後
+        // (DH が LOD 地形を描き始める前) に控えておきます。viewBob が使います。
+        if (event.getStage() == RenderLevelStageEvent.Stage.AFTER_SKY) {
+            try {
+                mcModelView = new Matrix4f(event.getModelViewMatrix());
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+        // 【デバッグ用】本物の横に並べるゴーストは、本物の車両と同じ段階 (エンティティを描いた直後) で描きます。
+        // (天候の後に描くと、シェーダー使用時に半透明の物と同じ扱いになり、透けて見えるため)
+        boolean entitiesStage = event.getStage() == RenderLevelStageEvent.Stage.AFTER_ENTITIES;
+        if (entitiesStage) {
+            if (!debugBesideReal()) return;
+        } else if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_WEATHER) {
+            return;
+        }
 
         Minecraft mc = Minecraft.getInstance();
         ClientLevel level = mc.level;
         if (level == null) return;
 
-        // DH の各種フックを登録します。
-        // ここより後で処理を打ち切ると、DH の行列やイベントが一切使えなくなるため、
-        // 必ず最初に通してください。
-        DhDepthTexture.init();
-        // 【デバッグ用】このときの霧の設定を記録します
-        GhostDebug.vanillaFog(RenderSystem.getShaderFogStart(), RenderSystem.getShaderFogEnd());
-
-        if (!Config.RENDER_GHOSTS.get()) {
-            GhostDebug.vanillaNote("render-ghosts-off");
-            return;
+        if (!entitiesStage) {
+            // DH の各種フックを登録します。
+            // ここより後で処理を打ち切ると、DH の行列やイベントが一切使えなくなるため、
+            // 必ず最初に通してください。
+            DhDepthTexture.init();
         }
+
+        if (!Config.RENDER_GHOSTS.get()) return;
 
         // DH のバッファへ直接描く方式では、遠方 (LOD 地形の範囲) のゴーストは
         // DH のコピー直前イベントの中で描画済みです。ここでは読み込み済みの地形の中にいるゴーストだけを描きます。
@@ -262,18 +346,7 @@ public class GhostRenderer {
 
         var ghosts = GhostVehicleStore.all();
 
-        boolean logThisFrame = false;
-        if (Config.DEBUG_LOG.get() && ++debugFrameCounter >= 120) {
-            debugFrameCounter = 0;
-            logThisFrame = true;
-        }
-
-        if (ghosts.isEmpty()) {
-            if (logThisFrame) {
-                SuperbHorizons.LOGGER.info("[Superb Horizons] ghosts=0");
-            }
-            return;
-        }
+        if (ghosts.isEmpty()) return;
 
         int intervalMs = Config.UPDATE_INTERVAL.get() * 50; // 1 tick = 50ms
         Camera camera = event.getCamera();
@@ -282,10 +355,17 @@ public class GhostRenderer {
         EntityRenderDispatcher dispatcher = mc.getEntityRenderDispatcher();
 
         // ---- 描画状態の準備 ----------------------------------------
+        // 本物の車両などで、まだ描かれずに溜まっている分を、ここで先に描き切ります。
+        // (2026/11/29: 「本物の車両のテクスチャだけが揺れる」の原因。
+        //  この後でモデルビュー行列に視点の揺れを入れるため、溜まった分を後から描くと
+        //  本物の車両に揺れが二重にかかっていました。シェーダー使用時は本物の車両の多くが溜められます)
+        buffers.endBatch();
         // モデルビュー行列をリセットし、カメラの角度から座標変換を組み立て直します
         Matrix4fStack modelViewStack = RenderSystem.getModelViewStack();
         modelViewStack.pushMatrix();
         modelViewStack.identity();
+        // 視点の揺れ (シェーダー使用時はモデルビュー行列の側にあります) を本物の車両と同じく入れます
+        modelViewStack.mul(viewBob(camera, ShaderDhOcclusion.isShaderPackInUse()));
         // 1.21 の Minecraft と同じく、カメラの回転はモデルビュー行列の側に入れます。
         // (PoseStack 側に入れると、車体の向き (法線) と光の向きの基準がずれ、明暗がおかしくなります)
         modelViewStack.rotate(Axis.XP.rotationDegrees(camera.getXRot()));
@@ -305,42 +385,37 @@ public class GhostRenderer {
         // ---- 描画 --------------------------------------------------
         // Accelerated Rendering が入っている場合、ゴーストを描く間だけ通常の描き方にしてもらいます
         // (後でまとめて描かれると位置が抜け落ちてプレイヤーの真上に出るため。AcceleratedRenderingCompat を参照)
-        int drawn = 0;
         boolean arVanilla = AcceleratedRenderingCompat.useVanillaPipeline();
+        // SBW Optimized が本物の車両の分として控えている「描く予定」を、ゴーストを描く間だけ脇に避けます
+        // (ゴーストの分だけを描き切るため。SbwOptimizedCompat.stashOthers を参照)
+        Object sbwStash = SbwOptimizedCompat.stashOthers();
         try {
         for (GhostVehicle ghost : ghosts) {
+            // 【デバッグ用】本物の横に並べるゴーストは本物と同じ段階で、それ以外はこれまでどおり天候の後に描きます
+            boolean besideHere = debugBeside(ghost);
+            if (entitiesStage != besideHere) continue;
             // SBW が既に消した弾は、ゴーストでも出しません
-            if (removedBySbw(level, ghost, cam)) {
-                GhostDebug.vanilla(ghost, "sbw-removed");
-                continue;
-            }
+            if (removedBySbw(level, ghost, cam)) continue;
             // DH が Minecraft の画面を LOD へ置き換える距離か (本物の車両も見えなくなる距離)
             // DH の画面にゴーストを描く方式 (dhModel) のときだけ考えます。
             // ghostStyle = model のときにこれを考えると、本物とゴーストが同時に描かれて重なってしまいます
             boolean faded = dh && inDhFadeZone(ghost, cam);
             // 本物のエンティティが画面に描かれているならそちらに任せる (置き換えで見えなくなる距離は除く)
-            if (!faded && realEntityDrawsItself(level, ghost, cam)) {
-                GhostDebug.vanilla(ghost, "real-shown");
-                continue;
-            }
+            // (【デバッグ用】並べて表示する機能が有効なら、本物が描かれていてもゴーストを描きます)
+            if (!faded && !debugBeside(ghost) && realEntityDrawsItself(level, ghost, cam)) continue;
             // 読み込み済みの地形の中か (中なら、その場所の実際の明るさで描きます)
             boolean nearby = insideLoadedTerrain(level, ghost, cam);
             // 遠方 (または置き換えの距離) のゴーストは DH 側で描画済み
-            if (dh && (!nearby || faded)) {
-                GhostDebug.vanilla(ghost, "far-dh");
-                continue;
-            }
+            if (dh && (!nearby || faded)) continue;
 
             Entity dummy = ghost.getDummy(level);
-            if (dummy == null) {
-                GhostDebug.vanilla(ghost, "no-dummy");
-                continue;
-            }
+            if (dummy == null) continue;
 
             float t = ghost.lerpFactor(intervalMs);
-            double gx = ghost.lerpX(t);
+            // 【デバッグ用】並べて表示するときは、本物の右横にずらします
+            double gx = ghost.lerpX(t) + debugSideX(ghost, level, ghost.lerpYRot(t));
             double gy = ghost.lerpY(t);
-            double gz = ghost.lerpZ(t);
+            double gz = ghost.lerpZ(t) + debugSideZ(ghost, level, ghost.lerpYRot(t));
             float gyRot = ghost.lerpYRot(t);
             float gxRot = ghost.lerpXRot(t);
             float gRoll = ghost.lerpRoll(t);
@@ -370,8 +445,9 @@ public class GhostRenderer {
             int light = lightFor(dispatcher, ghost, dummy, nearby);
 
             try {
-                if (fullDetail && !ghost.projectile) {
-                    // --- 通常モデルで描く (SBW の簡略モデルを使わせない) ---
+                if (fullDetail && !ghost.projectile && legacyFullDetail()) {
+                    // --- 【旧方式】通常モデルで描く (SBW の簡略モデルを使わせない) ---
+                    // (SbwLodBypass が使えない古い SBW で、シェーダーを使っていないときだけ通ります)
                     // DhModelRenderer と同じ方法です。車両の位置を PoseStack ではなくモデルビュー行列の側に
                     // 入れると、画面上の位置は同じまま SBW からは距離 0 に見えるので、通常モデルが選ばれます。
                     buffers.endBatch();
@@ -392,21 +468,21 @@ public class GhostRenderer {
                         RenderSystem.setProjectionMatrix(projection, sorting);
                     }
                 } else {
+                    // 位置は普通に PoseStack で渡します (シェーダーとの相性のため。SbwLodBypass を参照)。
+                    // 通常モデルで描く設定なら、描く間だけ SBW の簡略モデルへの切り替えを止めます。
+                    long lod = (fullDetail && !ghost.projectile) ? SbwLodBypass.begin() : SbwLodBypass.NOT_USED;
                     pose.pushPose();
                     pose.translate(rx, ry, rz);
                     try {
                         dispatcher.render(dummy, 0.0D, 0.0D, 0.0D, gyRot, 1.0F, pose, buffers, light);
                     } finally {
                         pose.popPose();
+                        SbwLodBypass.end(lod);
                     }
                 }
-                drawn++;
-                GhostDebug.vanilla(ghost, "drawn");
             } catch (Throwable e) {
                 SuperbHorizons.LOGGER.warn("[Superb Horizons] ghost render failed for entity {}",
                         ghost.entityId, e);
-                GhostDebug.vanilla(ghost, "error");
-                GhostDebug.error("vanilla", ghost, e);
                 ghost.discardDummy();
             }
         }
@@ -415,6 +491,7 @@ public class GhostRenderer {
         // SBW Optimized が後回しにした部品 (転輪・履帯など) を、ゴーストの位置のまま描き切らせます
         SbwOptimizedCompat.flushQueuedModels();
         } finally {
+            SbwOptimizedCompat.restoreOthers(sbwStash);
             AcceleratedRenderingCompat.restore(arVanilla);
         }
 
@@ -423,58 +500,6 @@ public class GhostRenderer {
         modelViewStack.popMatrix();
         RenderSystem.applyModelViewMatrix();
 
-        if (logThisFrame) {
-            SuperbHorizons.LOGGER.info("[Superb Horizons] ghosts={} drawn={} (style=model)",
-                    ghosts.size(), drawn);
-        }
-    }
-
-    /**
-     * 【デバッグ用】ゴーストの位置に、地形を無視して常に手前に見える枠を描きます (debugLog = true のときだけ)。
-     *  緑 … このフレームでゴーストを描いた
-     *  青 … 本物の車両に任せた (ゴーストは描いていない)
-     *  赤 … 描かなかった (理由はログの change 行)
-     * 枠の上には、遠くからでも見つけやすいよう高さ 40 ブロックの柱を立てます。
-     * 「緑の枠は見えるのに戦車が見えない」なら、描いてはいるのに何かに隠されている / 塗りつぶされている、と分かります。
-     */
-    private static void renderDebugBoxes(Camera camera) {
-        var ghosts = GhostVehicleStore.all();
-        if (ghosts.isEmpty()) return;
-        Vec3 cam = camera.getPosition();
-        MultiBufferSource.BufferSource buffers = Minecraft.getInstance().renderBuffers().bufferSource();
-        buffers.endBatch();
-
-        Matrix4fStack mv = RenderSystem.getModelViewStack();
-        mv.pushMatrix();
-        mv.identity();
-        mv.rotate(Axis.XP.rotationDegrees(camera.getXRot()));
-        mv.rotate(Axis.YP.rotationDegrees(camera.getYRot() + 180.0F));
-        RenderSystem.applyModelViewMatrix();
-        PoseStack pose = new PoseStack();
-        // 深度の比較を「常に描く」にします (Minecraft 側の記録は LEQUAL のまま、OpenGL にだけ直接設定)
-        RenderSystem.depthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
-        org.lwjgl.opengl.GL11.glDepthFunc(org.lwjgl.opengl.GL11.GL_ALWAYS);
-        try {
-            com.mojang.blaze3d.vertex.VertexConsumer vc = buffers.getBuffer(net.minecraft.client.renderer.RenderType.lines());
-            for (GhostVehicle g : ghosts) {
-                String state = GhostDebug.overlayState(g.entityId);
-                float r = 1.0F, gr = 0.0F, b = 0.0F;
-                if (state.equals("drawn")) { r = 0.0F; gr = 1.0F; b = 0.0F; }
-                else if (state.equals("real")) { r = 0.2F; gr = 0.6F; b = 1.0F; }
-                double x = g.x - cam.x, y = g.y - cam.y, z = g.z - cam.z;
-                net.minecraft.client.renderer.LevelRenderer.renderLineBox(pose, vc,
-                        new net.minecraft.world.phys.AABB(x - 3.0, y, z - 3.0, x + 3.0, y + 4.0, z + 3.0),
-                        r, gr, b, 1.0F);
-                net.minecraft.client.renderer.LevelRenderer.renderLineBox(pose, vc,
-                        new net.minecraft.world.phys.AABB(x - 0.25, y + 4.0, z - 0.25, x + 0.25, y + 44.0, z + 0.25),
-                        r, gr, b, 1.0F);
-            }
-            buffers.endBatch(net.minecraft.client.renderer.RenderType.lines());
-        } finally {
-            org.lwjgl.opengl.GL11.glDepthFunc(org.lwjgl.opengl.GL11.GL_LEQUAL);
-            mv.popMatrix();
-            RenderSystem.applyModelViewMatrix();
-        }
     }
 
     /**

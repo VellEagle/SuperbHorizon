@@ -11,6 +11,12 @@ import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GL33;
 
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * Distant Horizons の描画イベントの中でゴーストを描くときに、
  * OpenGL の状態を「借りて、そのまま返す」ための仕組みです。
@@ -49,11 +55,16 @@ final class GlStateGuard {
     private final boolean[] colorMask = new boolean[4];
     private final int[] viewport = new int[4];
 
+    /** Minecraft の記録 (GlStateManager の中の値) の控え。控えられなかった場合は null */
+    private Object[] cacheValues;
+
     private GlStateGuard() {}
 
     /** 描く直前に呼びます。今の状態を控え、Minecraft の記録を実際の状態とそろえます。 */
     static GlStateGuard begin() {
         GlStateGuard saved = capture();
+        // Minecraft の記録も控えます (描き終わったら、描く前と全く同じ記録に戻すため)
+        saved.cacheValues = captureCache();
         try {
             syncMinecraftState();
         } catch (Throwable ignored) {
@@ -62,21 +73,159 @@ final class GlStateGuard {
         return saved;
     }
 
-    /** 描き終わったら必ず呼びます (finally の中で)。控えておいた状態へ戻します。 */
+    /**
+     * 描き終わったら必ず呼びます (finally の中で)。控えておいた状態へ戻します。
+     *
+     * ■ 2026/11/29 の修正 (シェーダー使用時に、近くの本物の車両が半透明・変な色になる / 地面が真っ黒になる)
+     * 以前は、描き終わった後の Minecraft の記録を「標準の値」にしていました。
+     * しかし Oculus などを使っていると、ゴーストを描く前の記録は標準の値とは限りません
+     * (例: ブレンド有効、操作中のテクスチャユニットが 0 番以外)。
+     * 記録だけが標準の値に書き換わり、実際の状態は元のままになるため、その後 Minecraft が
+     * 「ブレンドを切る」「0 番のユニットに切り替える」などの命令を「もう済んでいる」と省略してしまい、
+     * 本物の車両が半透明で描かれたり、地面の明るさ (ライトマップ) のテクスチャが上書きされたりしていました。
+     * そこで、記録を「描く前と全く同じ値」に戻します。
+     */
     void end() {
+        restore();
+        boolean cacheRestored = false;
         try {
-            // Minecraft のテクスチャの記録を「何も結び付けていない」にしてから実際の状態を戻します。
-            // こうしておくと、後で Minecraft がテクスチャを使うときに必ず結び付け直されます。
-            resetTextureCache();
+            cacheRestored = restoreCache(cacheValues);
         } catch (Throwable ignored) {
         }
-        restore();
+        if (!cacheRestored) {
+            // 記録を控えられなかった場合は、従来どおりテクスチャの記録を「何も結び付けていない」にします
+            try {
+                GlStateGuard fallback = capture();
+                resetTextureCache();
+                fallback.restore();
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             // Minecraft の「今どの頂点バッファを使っているか」の記録も捨てます
             // (戻した後の状態は DH や他の Mod のものなので)
             BufferUploader.invalidate();
         } catch (Throwable ignored) {
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Minecraft の記録 (GlStateManager の中の値) を、名前に頼らずまるごと控える仕組み
+    // ------------------------------------------------------------------
+    // GlStateManager は「今のブレンド」「今のテクスチャ」などを、内部のクラス (BlendState など) に記録しています。
+    // これらは非公開なので、型の情報を手がかりに、書き換え可能な数値の項目をすべて集めて控えます。
+    // (項目の名前はゲームの配布版では変わってしまうため、名前は使いません)
+
+    private static boolean cacheLookedUp = false;
+    private static Field[] cacheFields;
+    private static Object[] cacheOwners;
+    /** テクスチャの結び付けの記録 (TEXTURES[i] の中の数値)。戻した後に -1 (= 不明) にします */
+    private static Field[] textureFields;
+    private static Object[] textureOwners;
+
+    private static void lookUpCache() {
+        cacheLookedUp = true;
+        try {
+            List<Field> fs = new ArrayList<>();
+            List<Object> os = new ArrayList<>();
+            List<Field> tfs = new ArrayList<>();
+            List<Object> tos = new ArrayList<>();
+            Class<?> gsm = GlStateManager.class;
+            for (Field f : gsm.getDeclaredFields()) {
+                int mod = f.getModifiers();
+                if (!Modifier.isStatic(mod)) continue;
+                Class<?> t = f.getType();
+                if (t.isPrimitive()) {
+                    if (Modifier.isFinal(mod)) continue;
+                    f.setAccessible(true);
+                    fs.add(f);
+                    os.add(null);
+                } else if (t.isArray() && isStateClass(t.getComponentType())) {
+                    f.setAccessible(true);
+                    Object arr = f.get(null);
+                    if (arr == null) continue;
+                    for (int i = 0; i < Array.getLength(arr); i++) {
+                        Object element = Array.get(arr, i);
+                        collect(element, fs, os, 0);
+                        collect(element, tfs, tos, 0);
+                    }
+                } else if (isStateClass(t)) {
+                    f.setAccessible(true);
+                    collect(f.get(null), fs, os, 0);
+                }
+            }
+            // 画面の表示範囲 (Viewport) などは、入れ子の列挙型の中に記録されています
+            for (Class<?> c : gsm.getDeclaredClasses()) {
+                if (!c.isEnum()) continue;
+                Object[] constants = c.getEnumConstants();
+                if (constants == null) continue;
+                for (Object k : constants) collect(k, fs, os, 0);
+            }
+            if (!fs.isEmpty()) {
+                cacheFields = fs.toArray(new Field[0]);
+                cacheOwners = os.toArray();
+                textureFields = tfs.toArray(new Field[0]);
+                textureOwners = tos.toArray();
+            }
+        } catch (Throwable e) {
+            cacheFields = null;
+        }
+    }
+
+    private static boolean isStateClass(Class<?> c) {
+        return c != null && c.getEnclosingClass() == GlStateManager.class;
+    }
+
+    /** obj の中の、書き換え可能な数値の項目を集めます (入れ子の記録用クラスの中も辿ります) */
+    private static void collect(Object obj, List<Field> fs, List<Object> os, int depth) throws Exception {
+        if (obj == null || depth > 3) return;
+        for (Class<?> c = obj.getClass(); c != null && c != Object.class && c != Enum.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                int mod = f.getModifiers();
+                if (Modifier.isStatic(mod)) continue;
+                Class<?> t = f.getType();
+                if (t.isPrimitive()) {
+                    if (Modifier.isFinal(mod)) continue;
+                    f.setAccessible(true);
+                    fs.add(f);
+                    os.add(obj);
+                } else if (isStateClass(t)) {
+                    f.setAccessible(true);
+                    collect(f.get(obj), fs, os, depth + 1);
+                }
+            }
+        }
+    }
+
+    /** Minecraft の記録を控えます。控えられなければ null */
+    private static Object[] captureCache() {
+        if (!cacheLookedUp) lookUpCache();
+        if (cacheFields == null) return null;
+        try {
+            Object[] values = new Object[cacheFields.length];
+            for (int i = 0; i < cacheFields.length; i++) {
+                values[i] = cacheFields[i].get(cacheOwners[i]);
+            }
+            return values;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /**
+     * Minecraft の記録を、控えておいた値へ戻します (OpenGL への命令は出しません)。
+     * テクスチャの結び付けの記録だけは -1 (= 不明) にして、次に使うときに必ず結び付け直させます
+     * (Oculus など、結び付けの瞬間を見ている Mod が正しく追従できるように)。
+     */
+    private static boolean restoreCache(Object[] values) throws Exception {
+        if (values == null || cacheFields == null || values.length != cacheFields.length) return false;
+        for (int i = 0; i < cacheFields.length; i++) {
+            cacheFields[i].set(cacheOwners[i], values[i]);
+        }
+        for (int i = 0; i < textureFields.length; i++) {
+            if (textureFields[i].getType() == int.class) textureFields[i].setInt(textureOwners[i], -1);
+        }
+        return true;
     }
 
     // ------------------------------------------------------------------

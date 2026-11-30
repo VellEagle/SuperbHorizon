@@ -52,6 +52,7 @@ public class DhDepthHook extends DhApiBeforeRenderEvent {
      * イベントを登録します。何度呼んでも 1 回しか登録されません。
      * 登録に失敗した場合は false を返し、次に呼ばれたときにもう一度試します。
      */
+
     public static boolean register() {
         if (registered) return true;
         try {
