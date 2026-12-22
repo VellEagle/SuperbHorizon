@@ -222,6 +222,7 @@ public class VehicleTracker {
             }
 
             for (ServerPlayer player : serverLevel.players()) {
+                if (!player.connection.hasChannel(GhostSnapshotPacket.TYPE)) continue;
                 List<GhostSnapshotPacket.Entry> entries = new ArrayList<>();
                 // このプレイヤーへ前回までに送った武器データの記録 (今回送る車両の分だけ残します)
                 Map<Integer, long[]> sentBefore = GUN_DATA_SENT.getOrDefault(player.getUUID(), Map.of());

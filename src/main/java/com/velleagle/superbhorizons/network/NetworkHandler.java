@@ -23,7 +23,7 @@ public class NetworkHandler {
     private static final String VERSION = "8";
 
     public static void register(RegisterPayloadHandlersEvent event) {
-        PayloadRegistrar registrar = event.registrar(VERSION);
+        PayloadRegistrar registrar = event.registrar(VERSION).optional();
         registrar.playToClient(
                 GhostSnapshotPacket.TYPE,
                 GhostSnapshotPacket.STREAM_CODEC,
